@@ -9,6 +9,12 @@ description = "Minimal no_std UEFI loader for signed g-0s.img on aarch64 and x86
 name = "g-0s-uefi-stub"
 path = "src/main.rs"
 
+[features]
+default = []
+# Dev-only opt-in for disposable QEMU OVMF NVRAM priming; disabled by default
+# so real bare-metal firmware boot Timeout NVRAM variables are never mutated.
+qemu-nvram-fast-timeout = []
+
 [dependencies]
 g-0s-abi = { path = "../../../abi" }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }

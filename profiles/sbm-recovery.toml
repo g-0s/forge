@@ -1,0 +1,16 @@
+[system]
+name = "sbm-recovery"
+arch = "aarch64"
+registry = "http://127.0.0.1:8787/pkg"
+
+[components]
+kernel         = { version = "0.1.0" }
+g-0s-init      = { version = "0.1.0" }
+drv-serial     = { version = "0.1.0" }
+drv-gop        = { version = "0.1.0" }
+drv-virtio-blk = { version = "0.1.0" }
+drv-nvme       = { version = "0.1.0" }
+drv-xhci       = { version = "0.1.0" }
+svc-usb-core   = { version = "0.1.0" }
+drv-hid        = { version = "0.1.0" }
+ui-sbm         = { version = "0.1.0" }

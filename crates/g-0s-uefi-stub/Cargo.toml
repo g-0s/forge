@@ -1,0 +1,15 @@
+[package]
+name = "g-0s-uefi-stub"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Minimal no_std UEFI loader for signed g-0s.img on aarch64 and x86_64"
+
+[[bin]]
+name = "g-0s-uefi-stub"
+path = "src/main.rs"
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
+sha2 = { version = "0.11", default-features = false }

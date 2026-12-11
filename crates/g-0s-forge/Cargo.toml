@@ -1,0 +1,16 @@
+[package]
+name = "g-0s-forge"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "0SFS-style binary assembler, Ed25519 signer, HTTP registry, and tiered runner for g-0s"
+
+[[bin]]
+name = "g-0s-forge"
+path = "src/main.rs"
+
+[dependencies]
+g-0s-abi = { path = "../../../abi" }
+g-0s-oracles = { path = "../../../oracles" }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
+sha2 = { version = "0.11", default-features = false }

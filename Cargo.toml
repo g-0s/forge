@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/g-0s-forge",
+    "crates/g-0s-uefi-stub",
+]
+default-members = ["crates/g-0s-forge"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -270,6 +270,18 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
         priming_vars = true;
     }
 
+    // Create deterministic 1 MiB virtual NVMe disk image with magic 512-byte sector 0.
+    let nvme_raw = std::env::temp_dir().join(format!("g-0s-nvme-{}.raw", std::process::id()));
+    let mut disk = vec![0u8; 1024 * 1024];
+    let magic = b"G-0S-NVME-SECTOR0-VERIFIED-2026";
+    disk[..magic.len()].copy_from_slice(magic);
+    for (i, b) in disk[magic.len()..512].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(73).wrapping_add(0x5A)) & 0xFF) as u8;
+    }
+    let expected_nvme_crc32c = g_0s_abi::crc32c(&disk[..512]);
+    let expected_nvme_hex = format!("0x{expected_nvme_crc32c:08x}");
+    fs::write(&nvme_raw, &disk).map_err(|e| format!("write nvme raw: {e}"))?;
+
     let mut qcmd = Command::new("qemu-system-aarch64");
     qcmd.args([
         "-M",
@@ -279,7 +291,7 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
         "-cpu",
         "host",
         "-m",
-        "256M",
+        "512M",
         "-nographic",
         "-no-reboot",
         "-nic",
@@ -300,6 +312,10 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
     qcmd.args([
         "-drive",
         &format!("if=virtio,format=raw,file=fat:rw:{}", esp.display()),
+        "-drive",
+        &format!("if=none,id=nvme0,format=raw,file={}", nvme_raw.display()),
+        "-device",
+        "nvme,drive=nvme0,serial=G0SNVME01",
     ]);
 
     let mut child = qcmd
@@ -308,6 +324,16 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn qemu-system-aarch64: {e}"))?;
+
+    // Drain stdout in a background thread so QEMU never blocks on full pipe buffers
+    // and non-UTF8 serial bytes never truncate output.
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
 
     // Hard 5-second watchdog per Hard Rule 5 (7 s only on one-time NVRAM Timeout=0 priming).
     let timeout_secs = if priming_vars { 7 } else { 5 };
@@ -326,16 +352,25 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    let mut stdout_str = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout_str);
-    }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let _ = fs::remove_dir_all(&esp);
+    let _ = fs::remove_file(&nvme_raw);
 
     let mut passed_summary = false;
     let mut boot_to_ui_us = u64::MAX;
     let mut oracles_passed = 0usize;
-    let kernel_elf = root.join("kernel/target/aarch64-unknown-none/release/g-0s-kernel");
+    let mut hw_el0_entries = 0u64;
+    let mut hw_svc_traps = 0u64;
+    let mut hw_ttbr0_switches = 0u64;
+    let mut hw_data_aborts = 0u64;
+    let mut nvme_crc1 = String::new();
+    let mut nvme_crc2 = String::new();
+    let mut nvme_serial = String::new();
+    let mut ui_fb_crc = String::new();
+    let drv_nvme_elf = root.join("base/target/aarch64-unknown-none/release/drv-nvme");
 
     for line in stdout_str.lines() {
         let l = line.trim();
@@ -346,30 +381,56 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
             }
             if l.contains("\"event\":\"fault\"") {
                 if let Some(pc) = extract_json_str(l, "pc") {
-                    let sym = symbolicate_pc(&kernel_elf, pc);
+                    let sym = symbolicate_pc(&drv_nvme_elf, pc);
                     println!(
                         "{{\"event\":\"symbolicate\",\"pc\":\"{pc}\",\"resolved\":\"{}\"}}",
                         sym.replace('"', "'")
                     );
                 }
             }
-            if l.contains("\"event\":\"summary\"") && l.contains("\"status\":\"pass\"") {
-                passed_summary = true;
+            if l.contains("\"event\":\"summary\"") {
+                if l.contains("\"status\":\"pass\"") {
+                    passed_summary = true;
+                }
                 if let Some(us) = extract_json_u64(l, "boot_to_ui_us") {
                     boot_to_ui_us = us;
                 }
+                hw_el0_entries = extract_json_u64(l, "hw_el0_entries").unwrap_or(0);
+                hw_svc_traps = extract_json_u64(l, "hw_svc_traps").unwrap_or(0);
+                hw_ttbr0_switches = extract_json_u64(l, "hw_ttbr0_or_cr3_switches").unwrap_or(0);
+                hw_data_aborts = extract_json_u64(l, "hw_data_aborts_caught").unwrap_or(0);
+                nvme_crc1 = extract_json_str(l, "nvme_sector0_crc32c").unwrap_or("").to_string();
+                nvme_crc2 = extract_json_str(l, "nvme_respawn_crc32c").unwrap_or("").to_string();
+                nvme_serial = extract_json_str(l, "nvme_serial").unwrap_or("").to_string();
+                ui_fb_crc = extract_json_str(l, "ui_fb_crc32c").unwrap_or("").to_string();
             }
         }
     }
 
     if timed_out {
-        return Err("Tier 3a QEMU exceeded 5 s hard watchdog timeout".into());
+        return Err(format!(
+            "Tier 3a QEMU exceeded 5 s hard watchdog timeout; tail={}",
+            stdout_str.chars().rev().take(400).collect::<String>().chars().rev().collect::<String>()
+        ));
     }
     if !passed_summary || oracles_passed < 6 {
         return Err(format!(
-            "Tier 3a failed: summary_pass={passed_summary}, oracles_passed={oracles_passed}, raw_tail={}",
-            stdout_str.chars().rev().take(240).collect::<String>().chars().rev().collect::<String>()
+            "Tier 3a failed: summary_pass={passed_summary}, oracles_passed={oracles_passed}, hw=({hw_el0_entries},{hw_svc_traps},{hw_ttbr0_switches},{hw_data_aborts}), nvme=({nvme_serial},{nvme_crc1},{nvme_crc2},exp={expected_nvme_hex}), ui={ui_fb_crc}, raw_tail={}",
+            stdout_str.chars().rev().take(320).collect::<String>().chars().rev().collect::<String>()
         ));
+    }
+    if hw_el0_entries < 4 || hw_svc_traps < 100 || hw_ttbr0_switches < 20 || hw_data_aborts < 1 {
+        return Err(format!(
+            "Tier 3a hardware counter check failed: el0={hw_el0_entries}, svc={hw_svc_traps}, ttbr0={hw_ttbr0_switches}, aborts={hw_data_aborts}"
+        ));
+    }
+    if nvme_serial != "G0SNVME01" || nvme_crc1 != expected_nvme_hex || nvme_crc2 != expected_nvme_hex {
+        return Err(format!(
+            "Tier 3a real NVMe verification failed: serial={nvme_serial:?}, crc1={nvme_crc1}, crc2={nvme_crc2}, expected={expected_nvme_hex}"
+        ));
+    }
+    if ui_fb_crc.is_empty() || ui_fb_crc == "0x00000000" {
+        return Err(format!("Tier 3a sbm-gfx framebuffer CRC32C invalid: {ui_fb_crc}"));
     }
     if boot_to_ui_us > budgets.aarch64_hvf_boot_to_ui_us_max {
         return Err(format!(
@@ -379,10 +440,17 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
     }
 
     println!(
-        "{{\"event\":\"tier3a_hvf\",\"status\":\"pass\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{}}}",
+        "{{\"event\":\"tier3a_hvf\",\"status\":\"pass\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
         t0.elapsed().as_millis(),
         boot_to_ui_us,
-        oracles_passed
+        oracles_passed,
+        hw_el0_entries,
+        hw_svc_traps,
+        hw_ttbr0_switches,
+        hw_data_aborts,
+        nvme_serial,
+        nvme_crc1,
+        ui_fb_crc
     );
     Ok(())
 }

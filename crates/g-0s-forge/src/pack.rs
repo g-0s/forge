@@ -51,12 +51,13 @@ pub fn pack_image(
     let mut cursor = 4096usize; // Page 0 holds ImgHeader + ImgSignatureBlock + ComponentEntry table
 
     for c in components {
-        let max_bytes = match c.role {
-            ComponentRole::Kernel => budgets.kernel_elf_max,
-            ComponentRole::Init => budgets.init_elf_max,
-            _ => budgets.driver_elf_max,
+        let (max_bytes, forbid_fmt) = match c.role {
+            ComponentRole::Kernel => (budgets.kernel_elf_max, true),
+            ComponentRole::Init => (budgets.init_elf_max, true),
+            ComponentRole::Ui => (budgets.ui_elf_max, false),
+            _ => (budgets.driver_elf_max, true),
         };
-        let elf_rep = inspect_elf(&c.path, max_bytes, true)?;
+        let elf_rep = inspect_elf(&c.path, max_bytes, forbid_fmt)?;
         if elf_rep.meta.arch != arch {
             return Err(format!(
                 "{}: arch mismatch (got {}, expected {})",

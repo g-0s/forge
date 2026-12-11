@@ -18,6 +18,17 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn run_capture(cmd: &mut Command, label: &str) -> Result<(bool, String, String), String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{label}: failed to spawn: {e}"))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
 /// Writes the deterministic 1 MiB virtual NVMe disk image with magic sector 0
 /// (`G-0S-NVME-SECTOR0-VERIFIED-2026`) and returns its expected lowercase hex CRC32C.
 fn write_nvme_magic_disk(path: &Path) -> Result<String, String> {
@@ -384,6 +395,61 @@ pub fn workspace_components(root: &Path, arch: &str) -> Vec<PackComponent> {
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tier1V2Telemetry {
+    pub sim_tests_passed: bool,
+    pub svc_iommu_tests_passed: bool,
+    pub elapsed_ms: u128,
+}
+
+impl Tier1V2Telemetry {
+    pub fn passed(&self) -> bool {
+        self.sim_tests_passed && self.svc_iommu_tests_passed
+    }
+
+    pub fn to_jsonl(self) -> String {
+        let status = if self.passed() { "pass" } else { "fail" };
+        format!(
+            "{{\"event\":\"tier1_v2\",\"status\":\"{}\",\"sim_tests_passed\":{},\"svc_iommu_tests_passed\":{},\"elapsed_ms\":{}}}",
+            status, self.sim_tests_passed, self.svc_iommu_tests_passed, self.elapsed_ms
+        )
+    }
+}
+
+fn count_cargo_test_results(stdout: &str) -> (usize, usize) {
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for line in stdout.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("test result:") {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            for w in tokens.windows(2) {
+                if w[1].starts_with("passed") {
+                    if let Ok(n) = w[0].parse::<usize>() {
+                        passed += n;
+                    }
+                } else if w[1].starts_with("failed") {
+                    if let Ok(n) = w[0].parse::<usize>() {
+                        failed += n;
+                    }
+                }
+            }
+        }
+    }
+    (passed, failed)
+}
+
+fn verify_tier1_dst_jsonl(stdout: &str, min_seeds: u64) -> bool {
+    stdout.lines().any(|line| {
+        let l = line.trim();
+        l.starts_with('{')
+            && l.ends_with('}')
+            && l.contains("\"event\":\"tier1_dst\"")
+            && l.contains("\"status\":\"pass\"")
+            && extract_json_u64(l, "seeds").unwrap_or(0) >= min_seeds
+    })
+}
+
 pub fn run_tier1(root: &Path, seeds: u64) -> Result<(), String> {
     run_checked(
         Command::new("cargo")
@@ -392,7 +458,104 @@ pub fn run_tier1(root: &Path, seeds: u64) -> Result<(), String> {
             .arg(root.join("sim/Cargo.toml"))
             .args(["--release", "--", "tier1", "--seeds", &seeds.to_string()]),
         "tier1 dst",
-    )
+    )?;
+    run_tier1_v2_inner(root, false).map(|_| ())
+}
+
+/// Tier 1-v2: Executes V2 `MockIommu` + `MockVmCompartment` DST tests in `sim` (including the
+/// 10,000-seed deterministic suite) and `svc-iommu` parser/policy unit tests in `base`.
+pub fn run_tier1_v2(root: &Path) -> Result<(), String> {
+    run_tier1_v2_inner(root, true).map(|_| ())
+}
+
+fn run_tier1_v2_inner(root: &Path, include_10k_dst: bool) -> Result<Tier1V2Telemetry, String> {
+    let t0 = Instant::now();
+    let mut errors = Vec::new();
+
+    let sim_manifest = root.join("sim/Cargo.toml");
+    let (sim_cmd_ok, sim_out, sim_err) = run_capture(
+        Command::new("cargo")
+            .arg("test")
+            .arg("--release")
+            .arg("--manifest-path")
+            .arg(&sim_manifest),
+        "sim v2 cargo test --release",
+    )?;
+    let (sim_passed, sim_failed) = count_cargo_test_results(&sim_out);
+    let mut sim_ok = sim_cmd_ok && sim_passed > 0 && sim_failed == 0;
+    if !sim_ok {
+        let diag = if sim_err.trim().is_empty() {
+            sim_out.trim()
+        } else {
+            sim_err.trim()
+        };
+        errors.push(format!(
+            "sim tests failed (ok={sim_cmd_ok}, passed={sim_passed}, failed={sim_failed}): {}",
+            tail_chars(diag, 240).replace('\r', "").replace('\n', " ")
+        ));
+    } else if include_10k_dst {
+        let (dst_cmd_ok, dst_out, dst_err) = run_capture(
+            Command::new("cargo")
+                .arg("run")
+                .arg("--release")
+                .arg("--manifest-path")
+                .arg(&sim_manifest)
+                .args(["--", "tier1", "--seeds", "10000"]),
+            "sim v2 10000-seed dst",
+        )?;
+        for line in dst_out.lines() {
+            let l = line.trim();
+            if l.starts_with('{') && l.ends_with('}') {
+                println!("{l}");
+            }
+        }
+        sim_ok = dst_cmd_ok && verify_tier1_dst_jsonl(&dst_out, 10_000);
+        if !sim_ok {
+            let diag = if dst_err.trim().is_empty() {
+                dst_out.trim()
+            } else {
+                dst_err.trim()
+            };
+            errors.push(format!(
+                "sim 10000-seed DST failed (ok={dst_cmd_ok}): {}",
+                tail_chars(diag, 240).replace('\r', "").replace('\n', " ")
+            ));
+        }
+    }
+
+    let (iommu_cmd_ok, iommu_out, iommu_err) = run_capture(
+        Command::new("cargo")
+            .arg("test")
+            .arg("--manifest-path")
+            .arg(root.join("base/Cargo.toml"))
+            .args(["-p", "svc-iommu"]),
+        "svc-iommu cargo test",
+    )?;
+    let (iommu_passed, iommu_failed) = count_cargo_test_results(&iommu_out);
+    let svc_iommu_ok = iommu_cmd_ok && iommu_passed > 0 && iommu_failed == 0;
+    if !svc_iommu_ok {
+        let diag = if iommu_err.trim().is_empty() {
+            iommu_out.trim()
+        } else {
+            iommu_err.trim()
+        };
+        errors.push(format!(
+            "svc-iommu tests failed (ok={iommu_cmd_ok}, passed={iommu_passed}, failed={iommu_failed}): {}",
+            tail_chars(diag, 240).replace('\r', "").replace('\n', " ")
+        ));
+    }
+
+    let telemetry = Tier1V2Telemetry {
+        sim_tests_passed: sim_ok,
+        svc_iommu_tests_passed: svc_iommu_ok,
+        elapsed_ms: t0.elapsed().as_millis(),
+    };
+    println!("{}", telemetry.to_jsonl());
+
+    if !telemetry.passed() {
+        return Err(format!("Tier 1-v2 verification failed: {}", errors.join("; ")));
+    }
+    Ok(telemetry)
 }
 
 pub fn run_tier2(root: &Path) -> Result<(), String> {
@@ -981,5 +1144,50 @@ mod tests {
         assert!(
             verify_tier3_telemetry("Tier 3b", &t, "0x11111111", 2, true, 50_000, &raw, "").is_err()
         );
+    }
+
+    #[test]
+    fn tier1_v2_telemetry_serializes_expected_jsonl() {
+        let ok = Tier1V2Telemetry {
+            sim_tests_passed: true,
+            svc_iommu_tests_passed: true,
+            elapsed_ms: 42,
+        };
+        assert!(ok.passed());
+        assert_eq!(
+            ok.to_jsonl(),
+            "{\"event\":\"tier1_v2\",\"status\":\"pass\",\"sim_tests_passed\":true,\"svc_iommu_tests_passed\":true,\"elapsed_ms\":42}"
+        );
+
+        let sim_fail = Tier1V2Telemetry {
+            sim_tests_passed: false,
+            svc_iommu_tests_passed: true,
+            elapsed_ms: 17,
+        };
+        assert!(!sim_fail.passed());
+        assert_eq!(
+            sim_fail.to_jsonl(),
+            "{\"event\":\"tier1_v2\",\"status\":\"fail\",\"sim_tests_passed\":false,\"svc_iommu_tests_passed\":true,\"elapsed_ms\":17}"
+        );
+    }
+
+    #[test]
+    fn tier1_v2_parsers_verify_cargo_test_and_dst_jsonl() {
+        let sample_ok = concat!(
+            "running 3 tests\n",
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        );
+        assert_eq!(count_cargo_test_results(sample_ok), (3, 0));
+
+        let sample_fail = "test result: FAILED. 7 passed; 1 failed; 0 ignored\n";
+        assert_eq!(count_cargo_test_results(sample_fail), (7, 1));
+
+        let dst_ok = "{\"event\":\"tier1_dst\",\"status\":\"pass\",\"seeds\":10000,\"elapsed_ms\":43}\n";
+        assert!(verify_tier1_dst_jsonl(dst_ok, 10_000));
+        assert!(!verify_tier1_dst_jsonl(dst_ok, 20_000));
+
+        let dst_fail = "{\"event\":\"tier1_dst\",\"status\":\"fail\",\"seeds\":10000,\"elapsed_ms\":43}\n";
+        assert!(!verify_tier1_dst_jsonl(dst_fail, 10_000));
     }
 }

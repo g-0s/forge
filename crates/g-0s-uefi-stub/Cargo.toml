@@ -8,6 +8,7 @@ description = "Minimal no_std UEFI loader for signed g-0s.img on aarch64 and x86
 [[bin]]
 name = "g-0s-uefi-stub"
 path = "src/main.rs"
+test = false
 
 [features]
 default = []

@@ -53,6 +53,8 @@ struct Tier3Telemetry {
     hw_svc_traps: u64,
     hw_ttbr0_or_cr3_switches: u64,
     hw_data_aborts_caught: u64,
+    hw_v2_syscalls: Option<u64>,
+    v2_syscalls_verified: Option<bool>,
     nvme_crc1: String,
     nvme_crc2: String,
     nvme_serial: String,
@@ -93,6 +95,8 @@ fn parse_tier3_jsonl(stdout_str: &str, drv_nvme_elf: &Path) -> Tier3Telemetry {
                 t.hw_ttbr0_or_cr3_switches =
                     extract_json_u64(l, "hw_ttbr0_or_cr3_switches").unwrap_or(0);
                 t.hw_data_aborts_caught = extract_json_u64(l, "hw_data_aborts_caught").unwrap_or(0);
+                t.hw_v2_syscalls = extract_json_u64(l, "hw_v2_syscalls");
+                t.v2_syscalls_verified = extract_json_bool(l, "v2_syscalls_verified");
                 t.nvme_crc1 = extract_json_str(l, "nvme_sector0_crc32c")
                     .unwrap_or("")
                     .to_string();
@@ -197,6 +201,16 @@ fn verify_tier3_telemetry(
             "{label} boot_to_ui_us {} exceeded ceiling {max_boot_to_ui_us}",
             t.boot_to_ui_us
         ));
+    }
+    if t.hw_v2_syscalls.is_some() || t.v2_syscalls_verified.is_some() {
+        let count = t.hw_v2_syscalls.unwrap_or(0);
+        let verified = t.v2_syscalls_verified.unwrap_or(false);
+        if count < 4 || !verified {
+            return Err(format!(
+                "{label} V2 syscall verification failed: hw_v2_syscalls={:?}, v2_syscalls_verified={:?}",
+                t.hw_v2_syscalls, t.v2_syscalls_verified
+            ));
+        }
     }
     Ok(())
 }
@@ -330,6 +344,18 @@ pub fn run_tier0(root: &Path) -> Result<(), String> {
             sha_hex,
             sum.out_path.display()
         );
+        let target = format!("{arch}-unknown-none");
+        for name in g_0s_oracles::ZERO_UNSAFE_POLICY_CRATES {
+            let elf = root.join(format!("base/target/{target}/release/{name}"));
+            let max_bytes = budgets
+                .v2_elf_max(name)
+                .ok_or_else(|| format!("missing V2 ELF budget for {name}"))?;
+            let rep = g_0s_oracles::inspect_elf(&elf, max_bytes, true)?;
+            println!(
+                "{{\"event\":\"v2_elf\",\"arch\":\"{arch}\",\"name\":\"{name}\",\"bytes\":{},\"max_bytes\":{},\"abi_hash\":\"{:#x}\"}}",
+                rep.size_bytes, max_bytes, rep.meta.abi_schema_hash
+            );
+        }
     }
 
     println!(
@@ -398,20 +424,33 @@ pub fn workspace_components(root: &Path, arch: &str) -> Vec<PackComponent> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tier1V2Telemetry {
     pub sim_tests_passed: bool,
-    pub svc_iommu_tests_passed: bool,
+    pub base_tests_passed: bool,
+    pub oracles_tests_passed: bool,
+    pub oracles_audit_passed: bool,
+    pub kernel_tests_passed: bool,
     pub elapsed_ms: u128,
 }
 
 impl Tier1V2Telemetry {
     pub fn passed(&self) -> bool {
-        self.sim_tests_passed && self.svc_iommu_tests_passed
+        self.sim_tests_passed
+            && self.base_tests_passed
+            && self.oracles_tests_passed
+            && self.oracles_audit_passed
+            && self.kernel_tests_passed
     }
 
     pub fn to_jsonl(self) -> String {
         let status = if self.passed() { "pass" } else { "fail" };
         format!(
-            "{{\"event\":\"tier1_v2\",\"status\":\"{}\",\"sim_tests_passed\":{},\"svc_iommu_tests_passed\":{},\"elapsed_ms\":{}}}",
-            status, self.sim_tests_passed, self.svc_iommu_tests_passed, self.elapsed_ms
+            "{{\"event\":\"tier1_v2\",\"status\":\"{}\",\"sim_tests_passed\":{},\"base_tests_passed\":{},\"oracles_tests_passed\":{},\"oracles_audit_passed\":{},\"kernel_tests_passed\":{},\"elapsed_ms\":{}}}",
+            status,
+            self.sim_tests_passed,
+            self.base_tests_passed,
+            self.oracles_tests_passed,
+            self.oracles_audit_passed,
+            self.kernel_tests_passed,
+            self.elapsed_ms
         )
     }
 }
@@ -462,8 +501,34 @@ pub fn run_tier1(root: &Path, seeds: u64) -> Result<(), String> {
     run_tier1_v2_inner(root, false).map(|_| ())
 }
 
-/// Tier 1-v2: Executes V2 `MockIommu` + `MockVmCompartment` DST tests in `sim` (including the
-/// 10,000-seed deterministic suite) and `svc-iommu` parser/policy unit tests in `base`.
+fn run_cargo_test_checked(
+    manifest: &Path,
+    extra_args: &[&str],
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Result<bool, String> {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("test").arg("--manifest-path").arg(manifest);
+    cmd.args(extra_args);
+    let (cmd_ok, out, err) = run_capture(&mut cmd, label)?;
+    let (passed, failed) = count_cargo_test_results(&out);
+    let ok = cmd_ok && passed > 0 && failed == 0;
+    if !ok {
+        let diag = if err.trim().is_empty() {
+            out.trim()
+        } else {
+            err.trim()
+        };
+        errors.push(format!(
+            "{label} failed (ok={cmd_ok}, passed={passed}, failed={failed}): {}",
+            tail_chars(diag, 240).replace('\r', "").replace('\n', " ")
+        ));
+    }
+    Ok(ok)
+}
+
+/// Tier 1-v2: Executes V2 `sim` unit + 10k-seed V1+V2 DST, `base` workspace tests across all V1/V2
+/// crates, `oracles` unit + static zero-`unsafe` policy audit across `base`, and `kernel` unit tests.
 pub fn run_tier1_v2(root: &Path) -> Result<(), String> {
     run_tier1_v2_inner(root, true).map(|_| ())
 }
@@ -472,28 +537,15 @@ fn run_tier1_v2_inner(root: &Path, include_10k_dst: bool) -> Result<Tier1V2Telem
     let t0 = Instant::now();
     let mut errors = Vec::new();
 
+    // (a) sim cargo test --release + 10,000-seed V1+V2 DST
     let sim_manifest = root.join("sim/Cargo.toml");
-    let (sim_cmd_ok, sim_out, sim_err) = run_capture(
-        Command::new("cargo")
-            .arg("test")
-            .arg("--release")
-            .arg("--manifest-path")
-            .arg(&sim_manifest),
+    let mut sim_ok = run_cargo_test_checked(
+        &sim_manifest,
+        &["--release"],
         "sim v2 cargo test --release",
+        &mut errors,
     )?;
-    let (sim_passed, sim_failed) = count_cargo_test_results(&sim_out);
-    let mut sim_ok = sim_cmd_ok && sim_passed > 0 && sim_failed == 0;
-    if !sim_ok {
-        let diag = if sim_err.trim().is_empty() {
-            sim_out.trim()
-        } else {
-            sim_err.trim()
-        };
-        errors.push(format!(
-            "sim tests failed (ok={sim_cmd_ok}, passed={sim_passed}, failed={sim_failed}): {}",
-            tail_chars(diag, 240).replace('\r', "").replace('\n', " ")
-        ));
-    } else if include_10k_dst {
+    if sim_ok && include_10k_dst {
         let (dst_cmd_ok, dst_out, dst_err) = run_capture(
             Command::new("cargo")
                 .arg("run")
@@ -523,31 +575,63 @@ fn run_tier1_v2_inner(root: &Path, include_10k_dst: bool) -> Result<Tier1V2Telem
         }
     }
 
-    let (iommu_cmd_ok, iommu_out, iommu_err) = run_capture(
-        Command::new("cargo")
-            .arg("test")
-            .arg("--manifest-path")
-            .arg(root.join("base/Cargo.toml"))
-            .args(["-p", "svc-iommu"]),
-        "svc-iommu cargo test",
+    // (b) base cargo test --workspace (all V1 + V2 crates)
+    let base_ok = run_cargo_test_checked(
+        &root.join("base/Cargo.toml"),
+        &["--workspace"],
+        "base cargo test --workspace",
+        &mut errors,
     )?;
-    let (iommu_passed, iommu_failed) = count_cargo_test_results(&iommu_out);
-    let svc_iommu_ok = iommu_cmd_ok && iommu_passed > 0 && iommu_failed == 0;
-    if !svc_iommu_ok {
-        let diag = if iommu_err.trim().is_empty() {
-            iommu_out.trim()
-        } else {
-            iommu_err.trim()
-        };
-        errors.push(format!(
-            "svc-iommu tests failed (ok={iommu_cmd_ok}, passed={iommu_passed}, failed={iommu_failed}): {}",
-            tail_chars(diag, 240).replace('\r', "").replace('\n', " ")
-        ));
+
+    // (c) oracles cargo test + static zero-unsafe policy lint across base + full workspace audit
+    let oracles_tests_ok = run_cargo_test_checked(
+        &root.join("oracles/Cargo.toml"),
+        &[],
+        "oracles cargo test",
+        &mut errors,
+    )?;
+    let mut oracles_audit_ok = true;
+    for crate_name in g_0s_oracles::ZERO_UNSAFE_POLICY_CRATES {
+        let crate_dir = root.join("base/crates").join(crate_name);
+        if let Err(violations) = g_0s_oracles::check_zero_unsafe_crate(crate_name, &crate_dir) {
+            oracles_audit_ok = false;
+            errors.push(format!(
+                "zero-unsafe lint {crate_name}: {}",
+                violations.join("; ")
+            ));
+        }
     }
+    match Budgets::load(&root.join("oracles/budgets.toml")) {
+        Ok(budgets) => {
+            let report = g_0s_oracles::audit_workspace(root, &budgets);
+            if !report.violations.is_empty() {
+                oracles_audit_ok = false;
+                errors.push(format!(
+                    "oracles workspace audit: {}",
+                    report.violations.join("; ")
+                ));
+            }
+        }
+        Err(e) => {
+            oracles_audit_ok = false;
+            errors.push(format!("load budgets.toml: {e}"));
+        }
+    }
+
+    // (d) kernel cargo test
+    let kernel_ok = run_cargo_test_checked(
+        &root.join("kernel/Cargo.toml"),
+        &[],
+        "kernel cargo test",
+        &mut errors,
+    )?;
 
     let telemetry = Tier1V2Telemetry {
         sim_tests_passed: sim_ok,
-        svc_iommu_tests_passed: svc_iommu_ok,
+        base_tests_passed: base_ok,
+        oracles_tests_passed: oracles_tests_ok,
+        oracles_audit_passed: oracles_audit_ok,
+        kernel_tests_passed: kernel_ok,
         elapsed_ms: t0.elapsed().as_millis(),
     };
     println!("{}", telemetry.to_jsonl());
@@ -710,7 +794,7 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
     )?;
 
     println!(
-        "{{\"event\":\"tier3a_hvf\",\"status\":\"pass\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
+        "{{\"event\":\"tier3a_hvf\",\"status\":\"pass\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"hw_v2_syscalls\":{},\"v2_syscalls_verified\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
         t0.elapsed().as_millis(),
         t.boot_to_ui_us,
         t.oracles_passed,
@@ -718,6 +802,8 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
         t.hw_svc_traps,
         t.hw_ttbr0_or_cr3_switches,
         t.hw_data_aborts_caught,
+        t.hw_v2_syscalls.unwrap_or(0),
+        t.v2_syscalls_verified.unwrap_or(false),
         t.nvme_serial,
         t.nvme_crc1,
         t.ui_fb_crc
@@ -901,7 +987,7 @@ pub fn run_tier3b(root: &Path, remote_override: Option<&str>) -> Result<(), Stri
     )?;
 
     println!(
-        "{{\"event\":\"tier3b_kvm\",\"status\":\"pass\",\"host\":\"{}\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
+        "{{\"event\":\"tier3b_kvm\",\"status\":\"pass\",\"host\":\"{}\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"hw_v2_syscalls\":{},\"v2_syscalls_verified\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
         host,
         t0.elapsed().as_millis(),
         t.boot_to_ui_us,
@@ -910,6 +996,8 @@ pub fn run_tier3b(root: &Path, remote_override: Option<&str>) -> Result<(), Stri
         t.hw_svc_traps,
         t.hw_ttbr0_or_cr3_switches,
         t.hw_data_aborts_caught,
+        t.hw_v2_syscalls.unwrap_or(0),
+        t.v2_syscalls_verified.unwrap_or(false),
         t.nvme_serial,
         t.nvme_crc1,
         t.ui_fb_crc
@@ -1083,6 +1171,19 @@ fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{key}\":");
+    let start = line.find(&pat)? + pat.len();
+    let rest = line[start..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,30 +1245,85 @@ mod tests {
         assert!(
             verify_tier3_telemetry("Tier 3b", &t, "0x11111111", 2, true, 50_000, &raw, "").is_err()
         );
+
+        // V2 syscall telemetry when present must enforce >= 4 and verified=true
+        let v2_ok_raw = format!(
+            "{}\n",
+            raw.trim_end().replace(
+                "\"ui_fb_crc32c\":\"0x12345678\"}",
+                "\"ui_fb_crc32c\":\"0x12345678\",\"hw_v2_syscalls\":6,\"v2_syscalls_verified\":true}"
+            )
+        );
+        let tv2_ok = parse_tier3_jsonl(&v2_ok_raw, Path::new("/nonexistent/drv-nvme"));
+        assert_eq!(tv2_ok.hw_v2_syscalls, Some(6));
+        assert_eq!(tv2_ok.v2_syscalls_verified, Some(true));
+        assert!(
+            verify_tier3_telemetry("Tier 3a", &tv2_ok, crc, 1, false, 50_000, &v2_ok_raw, "")
+                .is_ok()
+        );
+
+        let v2_low_raw = format!(
+            "{}\n",
+            raw.trim_end().replace(
+                "\"ui_fb_crc32c\":\"0x12345678\"}",
+                "\"ui_fb_crc32c\":\"0x12345678\",\"hw_v2_syscalls\":3,\"v2_syscalls_verified\":true}"
+            )
+        );
+        let tv2_low = parse_tier3_jsonl(&v2_low_raw, Path::new("/nonexistent/drv-nvme"));
+        assert!(
+            verify_tier3_telemetry("Tier 3a", &tv2_low, crc, 1, false, 50_000, &v2_low_raw, "")
+                .is_err()
+        );
+
+        let v2_unverified_raw = format!(
+            "{}\n",
+            raw.trim_end().replace(
+                "\"ui_fb_crc32c\":\"0x12345678\"}",
+                "\"ui_fb_crc32c\":\"0x12345678\",\"hw_v2_syscalls\":6,\"v2_syscalls_verified\":false}"
+            )
+        );
+        let tv2_unv = parse_tier3_jsonl(&v2_unverified_raw, Path::new("/nonexistent/drv-nvme"));
+        assert!(verify_tier3_telemetry(
+            "Tier 3a",
+            &tv2_unv,
+            crc,
+            1,
+            false,
+            50_000,
+            &v2_unverified_raw,
+            ""
+        )
+        .is_err());
     }
 
     #[test]
     fn tier1_v2_telemetry_serializes_expected_jsonl() {
         let ok = Tier1V2Telemetry {
             sim_tests_passed: true,
-            svc_iommu_tests_passed: true,
+            base_tests_passed: true,
+            oracles_tests_passed: true,
+            oracles_audit_passed: true,
+            kernel_tests_passed: true,
             elapsed_ms: 42,
         };
         assert!(ok.passed());
         assert_eq!(
             ok.to_jsonl(),
-            "{\"event\":\"tier1_v2\",\"status\":\"pass\",\"sim_tests_passed\":true,\"svc_iommu_tests_passed\":true,\"elapsed_ms\":42}"
+            "{\"event\":\"tier1_v2\",\"status\":\"pass\",\"sim_tests_passed\":true,\"base_tests_passed\":true,\"oracles_tests_passed\":true,\"oracles_audit_passed\":true,\"kernel_tests_passed\":true,\"elapsed_ms\":42}"
         );
 
         let sim_fail = Tier1V2Telemetry {
             sim_tests_passed: false,
-            svc_iommu_tests_passed: true,
+            base_tests_passed: true,
+            oracles_tests_passed: true,
+            oracles_audit_passed: true,
+            kernel_tests_passed: true,
             elapsed_ms: 17,
         };
         assert!(!sim_fail.passed());
         assert_eq!(
             sim_fail.to_jsonl(),
-            "{\"event\":\"tier1_v2\",\"status\":\"fail\",\"sim_tests_passed\":false,\"svc_iommu_tests_passed\":true,\"elapsed_ms\":17}"
+            "{\"event\":\"tier1_v2\",\"status\":\"fail\",\"sim_tests_passed\":false,\"base_tests_passed\":true,\"oracles_tests_passed\":true,\"oracles_audit_passed\":true,\"kernel_tests_passed\":true,\"elapsed_ms\":17}"
         );
     }
 

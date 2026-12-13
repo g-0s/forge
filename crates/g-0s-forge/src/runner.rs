@@ -55,6 +55,9 @@ struct Tier3Telemetry {
     hw_data_aborts_caught: u64,
     hw_v2_syscalls: Option<u64>,
     v2_syscalls_verified: Option<bool>,
+    hw_restricted_exits: Option<u64>,
+    linux_el0_guest_verified: Option<bool>,
+    iommu_hw: String,
     nvme_crc1: String,
     nvme_crc2: String,
     nvme_serial: String,
@@ -97,6 +100,11 @@ fn parse_tier3_jsonl(stdout_str: &str, drv_nvme_elf: &Path) -> Tier3Telemetry {
                 t.hw_data_aborts_caught = extract_json_u64(l, "hw_data_aborts_caught").unwrap_or(0);
                 t.hw_v2_syscalls = extract_json_u64(l, "hw_v2_syscalls");
                 t.v2_syscalls_verified = extract_json_bool(l, "v2_syscalls_verified");
+                t.hw_restricted_exits = extract_json_u64(l, "hw_restricted_exits");
+                t.linux_el0_guest_verified = extract_json_bool(l, "linux_el0_guest_verified");
+                t.iommu_hw = extract_json_str(l, "iommu_hw")
+                    .unwrap_or("none")
+                    .to_string();
                 t.nvme_crc1 = extract_json_str(l, "nvme_sector0_crc32c")
                     .unwrap_or("")
                     .to_string();
@@ -202,15 +210,21 @@ fn verify_tier3_telemetry(
             t.boot_to_ui_us
         ));
     }
-    if t.hw_v2_syscalls.is_some() || t.v2_syscalls_verified.is_some() {
-        let count = t.hw_v2_syscalls.unwrap_or(0);
-        let verified = t.v2_syscalls_verified.unwrap_or(false);
-        if count < 4 || !verified {
-            return Err(format!(
-                "{label} V2 syscall verification failed: hw_v2_syscalls={:?}, v2_syscalls_verified={:?}",
-                t.hw_v2_syscalls, t.v2_syscalls_verified
-            ));
-        }
+    let v2_count = t.hw_v2_syscalls.unwrap_or(0);
+    let v2_ok = t.v2_syscalls_verified.unwrap_or(false);
+    if v2_count < 8 || !v2_ok {
+        return Err(format!(
+            "{label} V2 syscall verification failed: hw_v2_syscalls={:?} (min 8), v2_syscalls_verified={:?}",
+            t.hw_v2_syscalls, t.v2_syscalls_verified
+        ));
+    }
+    let restricted_exits = t.hw_restricted_exits.unwrap_or(0);
+    let linux_guest_ok = t.linux_el0_guest_verified.unwrap_or(false);
+    if restricted_exits < 2 || !linux_guest_ok {
+        return Err(format!(
+            "{label} restricted EL0 Linux guest verification failed: hw_restricted_exits={:?} (min 2), linux_el0_guest_verified={:?}",
+            t.hw_restricted_exits, t.linux_el0_guest_verified
+        ));
     }
     Ok(())
 }
@@ -794,7 +808,7 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
     )?;
 
     println!(
-        "{{\"event\":\"tier3a_hvf\",\"status\":\"pass\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"hw_v2_syscalls\":{},\"v2_syscalls_verified\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
+        "{{\"event\":\"tier3a_hvf\",\"status\":\"pass\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"hw_v2_syscalls\":{},\"v2_syscalls_verified\":{},\"hw_restricted_exits\":{},\"linux_el0_guest_verified\":{},\"iommu_hw\":\"{}\",\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
         t0.elapsed().as_millis(),
         t.boot_to_ui_us,
         t.oracles_passed,
@@ -804,6 +818,9 @@ pub fn run_tier3a(root: &Path, custom_img: Option<&Path>) -> Result<(), String> 
         t.hw_data_aborts_caught,
         t.hw_v2_syscalls.unwrap_or(0),
         t.v2_syscalls_verified.unwrap_or(false),
+        t.hw_restricted_exits.unwrap_or(0),
+        t.linux_el0_guest_verified.unwrap_or(false),
+        t.iommu_hw,
         t.nvme_serial,
         t.nvme_crc1,
         t.ui_fb_crc
@@ -987,7 +1004,7 @@ pub fn run_tier3b(root: &Path, remote_override: Option<&str>) -> Result<(), Stri
     )?;
 
     println!(
-        "{{\"event\":\"tier3b_kvm\",\"status\":\"pass\",\"host\":\"{}\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"hw_v2_syscalls\":{},\"v2_syscalls_verified\":{},\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
+        "{{\"event\":\"tier3b_kvm\",\"status\":\"pass\",\"host\":\"{}\",\"wall_ms\":{},\"boot_to_ui_us\":{},\"oracles_passed\":{},\"hw_el0_entries\":{},\"hw_svc_traps\":{},\"hw_ttbr0_or_cr3_switches\":{},\"hw_data_aborts_caught\":{},\"hw_v2_syscalls\":{},\"v2_syscalls_verified\":{},\"hw_restricted_exits\":{},\"linux_el0_guest_verified\":{},\"iommu_hw\":\"{}\",\"nvme_serial\":\"{}\",\"nvme_crc32c\":\"{}\",\"ui_fb_crc32c\":\"{}\"}}",
         host,
         t0.elapsed().as_millis(),
         t.boot_to_ui_us,
@@ -998,6 +1015,9 @@ pub fn run_tier3b(root: &Path, remote_override: Option<&str>) -> Result<(), Stri
         t.hw_data_aborts_caught,
         t.hw_v2_syscalls.unwrap_or(0),
         t.v2_syscalls_verified.unwrap_or(false),
+        t.hw_restricted_exits.unwrap_or(0),
+        t.linux_el0_guest_verified.unwrap_or(false),
+        t.iommu_hw,
         t.nvme_serial,
         t.nvme_crc1,
         t.ui_fb_crc
@@ -1197,7 +1217,7 @@ mod tests {
                 "{{\"event\":\"oracle\",\"name\":\"oracle_ipc_dos_immunity\",\"status\":\"pass\",\"timer_ticks\":1,\"ns\":10}}\n",
                 "{{\"event\":\"oracle\",\"name\":\"oracle_driver_crash_recovery\",\"status\":\"pass\",\"timer_ticks\":1,\"ns\":10}}\n",
                 "{{\"event\":\"oracle\",\"name\":\"oracle_ota_trial_rollback\",\"status\":\"pass\",\"timer_ticks\":1,\"ns\":10}}\n",
-                "{{\"event\":\"summary\",\"status\":\"pass\",\"boot_to_ui_us\":12000,\"hw_el0_entries\":8,\"hw_svc_traps\":250,\"hw_ttbr0_or_cr3_switches\":40,\"hw_data_aborts_caught\":{aborts},\"nvme_serial\":\"G0SNVME01\",\"nvme_sector0_crc32c\":\"{crc}\",\"nvme_respawn_crc32c\":\"{crc}\",\"ui_fb_crc32c\":\"{ui_crc}\"}}\n"
+                "{{\"event\":\"summary\",\"status\":\"pass\",\"boot_to_ui_us\":12000,\"hw_el0_entries\":8,\"hw_svc_traps\":250,\"hw_ttbr0_or_cr3_switches\":40,\"hw_data_aborts_caught\":{aborts},\"nvme_serial\":\"G0SNVME01\",\"nvme_sector0_crc32c\":\"{crc}\",\"nvme_respawn_crc32c\":\"{crc}\",\"ui_fb_crc32c\":\"{ui_crc}\",\"hw_v2_syscalls\":9,\"v2_syscalls_verified\":true,\"hw_restricted_exits\":2,\"linux_el0_guest_verified\":true,\"iommu_hw\":\"none\"}}\n"
             ),
             aborts = aborts,
             crc = crc,
@@ -1246,54 +1266,26 @@ mod tests {
             verify_tier3_telemetry("Tier 3b", &t, "0x11111111", 2, true, 50_000, &raw, "").is_err()
         );
 
-        // V2 syscall telemetry when present must enforce >= 4 and verified=true
-        let v2_ok_raw = format!(
-            "{}\n",
-            raw.trim_end().replace(
-                "\"ui_fb_crc32c\":\"0x12345678\"}",
-                "\"ui_fb_crc32c\":\"0x12345678\",\"hw_v2_syscalls\":6,\"v2_syscalls_verified\":true}"
-            )
-        );
-        let tv2_ok = parse_tier3_jsonl(&v2_ok_raw, Path::new("/nonexistent/drv-nvme"));
-        assert_eq!(tv2_ok.hw_v2_syscalls, Some(6));
-        assert_eq!(tv2_ok.v2_syscalls_verified, Some(true));
-        assert!(
-            verify_tier3_telemetry("Tier 3a", &tv2_ok, crc, 1, false, 50_000, &v2_ok_raw, "")
-                .is_ok()
-        );
+        // V2 syscall & restricted EL0 Linux guest telemetry assertions
+        assert_eq!(t.hw_v2_syscalls, Some(9));
+        assert_eq!(t.v2_syscalls_verified, Some(true));
+        assert_eq!(t.hw_restricted_exits, Some(2));
+        assert_eq!(t.linux_el0_guest_verified, Some(true));
+        assert_eq!(t.iommu_hw, "none");
 
-        let v2_low_raw = format!(
-            "{}\n",
-            raw.trim_end().replace(
-                "\"ui_fb_crc32c\":\"0x12345678\"}",
-                "\"ui_fb_crc32c\":\"0x12345678\",\"hw_v2_syscalls\":3,\"v2_syscalls_verified\":true}"
-            )
-        );
-        let tv2_low = parse_tier3_jsonl(&v2_low_raw, Path::new("/nonexistent/drv-nvme"));
-        assert!(
-            verify_tier3_telemetry("Tier 3a", &tv2_low, crc, 1, false, 50_000, &v2_low_raw, "")
-                .is_err()
-        );
-
-        let v2_unverified_raw = format!(
-            "{}\n",
-            raw.trim_end().replace(
-                "\"ui_fb_crc32c\":\"0x12345678\"}",
-                "\"ui_fb_crc32c\":\"0x12345678\",\"hw_v2_syscalls\":6,\"v2_syscalls_verified\":false}"
-            )
-        );
-        let tv2_unv = parse_tier3_jsonl(&v2_unverified_raw, Path::new("/nonexistent/drv-nvme"));
-        assert!(verify_tier3_telemetry(
-            "Tier 3a",
-            &tv2_unv,
-            crc,
-            1,
-            false,
-            50_000,
-            &v2_unverified_raw,
-            ""
-        )
-        .is_err());
+        for (bad_from, bad_to) in [
+            ("\"hw_v2_syscalls\":9", "\"hw_v2_syscalls\":7"),
+            ("\"v2_syscalls_verified\":true", "\"v2_syscalls_verified\":false"),
+            ("\"hw_restricted_exits\":2", "\"hw_restricted_exits\":1"),
+            ("\"linux_el0_guest_verified\":true", "\"linux_el0_guest_verified\":false"),
+        ] {
+            let bad_raw = raw.replace(bad_from, bad_to);
+            let tb = parse_tier3_jsonl(&bad_raw, Path::new("/nonexistent/drv-nvme"));
+            assert!(
+                verify_tier3_telemetry("Tier 3a", &tb, crc, 1, false, 50_000, &bad_raw, "").is_err(),
+                "expected failure when replacing {bad_from} -> {bad_to}"
+            );
+        }
     }
 
     #[test]

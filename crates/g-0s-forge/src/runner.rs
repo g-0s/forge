@@ -212,17 +212,17 @@ fn verify_tier3_telemetry(
     }
     let v2_count = t.hw_v2_syscalls.unwrap_or(0);
     let v2_ok = t.v2_syscalls_verified.unwrap_or(false);
-    if v2_count < 8 || !v2_ok {
+    if v2_count < 12 || !v2_ok {
         return Err(format!(
-            "{label} V2 syscall verification failed: hw_v2_syscalls={:?} (min 8), v2_syscalls_verified={:?}",
+            "{label} V2 syscall verification failed: hw_v2_syscalls={:?} (min 12), v2_syscalls_verified={:?}",
             t.hw_v2_syscalls, t.v2_syscalls_verified
         ));
     }
     let restricted_exits = t.hw_restricted_exits.unwrap_or(0);
     let linux_guest_ok = t.linux_el0_guest_verified.unwrap_or(false);
-    if restricted_exits < 2 || !linux_guest_ok {
+    if restricted_exits < 4 || !linux_guest_ok {
         return Err(format!(
-            "{label} restricted EL0 Linux guest verification failed: hw_restricted_exits={:?} (min 2), linux_el0_guest_verified={:?}",
+            "{label} restricted EL0 Linux guest verification failed: hw_restricted_exits={:?} (min 4), linux_el0_guest_verified={:?}",
             t.hw_restricted_exits, t.linux_el0_guest_verified
         ));
     }
@@ -1217,7 +1217,7 @@ mod tests {
                 "{{\"event\":\"oracle\",\"name\":\"oracle_ipc_dos_immunity\",\"status\":\"pass\",\"timer_ticks\":1,\"ns\":10}}\n",
                 "{{\"event\":\"oracle\",\"name\":\"oracle_driver_crash_recovery\",\"status\":\"pass\",\"timer_ticks\":1,\"ns\":10}}\n",
                 "{{\"event\":\"oracle\",\"name\":\"oracle_ota_trial_rollback\",\"status\":\"pass\",\"timer_ticks\":1,\"ns\":10}}\n",
-                "{{\"event\":\"summary\",\"status\":\"pass\",\"boot_to_ui_us\":12000,\"hw_el0_entries\":8,\"hw_svc_traps\":250,\"hw_ttbr0_or_cr3_switches\":40,\"hw_data_aborts_caught\":{aborts},\"nvme_serial\":\"G0SNVME01\",\"nvme_sector0_crc32c\":\"{crc}\",\"nvme_respawn_crc32c\":\"{crc}\",\"ui_fb_crc32c\":\"{ui_crc}\",\"hw_v2_syscalls\":9,\"v2_syscalls_verified\":true,\"hw_restricted_exits\":2,\"linux_el0_guest_verified\":true,\"iommu_hw\":\"none\"}}\n"
+                "{{\"event\":\"summary\",\"status\":\"pass\",\"boot_to_ui_us\":12000,\"hw_el0_entries\":8,\"hw_svc_traps\":250,\"hw_ttbr0_or_cr3_switches\":40,\"hw_data_aborts_caught\":{aborts},\"nvme_serial\":\"G0SNVME01\",\"nvme_sector0_crc32c\":\"{crc}\",\"nvme_respawn_crc32c\":\"{crc}\",\"ui_fb_crc32c\":\"{ui_crc}\",\"hw_v2_syscalls\":15,\"v2_syscalls_verified\":true,\"hw_restricted_exits\":4,\"linux_el0_guest_verified\":true,\"iommu_hw\":\"none\"}}\n"
             ),
             aborts = aborts,
             crc = crc,
@@ -1267,16 +1267,16 @@ mod tests {
         );
 
         // V2 syscall & restricted EL0 Linux guest telemetry assertions
-        assert_eq!(t.hw_v2_syscalls, Some(9));
+        assert_eq!(t.hw_v2_syscalls, Some(15));
         assert_eq!(t.v2_syscalls_verified, Some(true));
-        assert_eq!(t.hw_restricted_exits, Some(2));
+        assert_eq!(t.hw_restricted_exits, Some(4));
         assert_eq!(t.linux_el0_guest_verified, Some(true));
         assert_eq!(t.iommu_hw, "none");
 
         for (bad_from, bad_to) in [
-            ("\"hw_v2_syscalls\":9", "\"hw_v2_syscalls\":7"),
+            ("\"hw_v2_syscalls\":15", "\"hw_v2_syscalls\":11"),
             ("\"v2_syscalls_verified\":true", "\"v2_syscalls_verified\":false"),
-            ("\"hw_restricted_exits\":2", "\"hw_restricted_exits\":1"),
+            ("\"hw_restricted_exits\":4", "\"hw_restricted_exits\":3"),
             ("\"linux_el0_guest_verified\":true", "\"linux_el0_guest_verified\":false"),
         ] {
             let bad_raw = raw.replace(bad_from, bad_to);
